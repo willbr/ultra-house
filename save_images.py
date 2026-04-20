@@ -11,14 +11,21 @@ import ctypes
 from ctypes import wintypes
 import time
 import re
+import os
 import sys
 import struct
 import argparse
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 # ====================== CONFIGURATION ======================
 # Brave image-viewer tab titles contain dimensions as "WIDTH×HEIGHT"
 # using U+00D7 (×), not ASCII 'x'. Don't "fix" this to 'x'.
 IMAGE_TAB_TITLE_RE = re.compile(r'\(\d+×\d+\)')
+
+# Chromium-based browsers (Brave/Chrome/Edge/Vivaldi) all use this class.
+# Filters out terminals/editors/etc. that happen to have (W×H) in the title.
+BRAVE_WINDOW_CLASS = 'Chrome_WidgetWin_1'
 
 ACTIVATE_DELAY = 0.3
 SAVE_DIALOG_DELAY = 0.6   # Time for Save As dialog to appear after Ctrl+S
@@ -65,6 +72,10 @@ user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
 user32.ReleaseDC.restype = ctypes.c_int
 user32.GetSystemMetrics.argtypes = [ctypes.c_int]
 user32.GetSystemMetrics.restype = ctypes.c_int
+user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetClassNameW.restype = ctypes.c_int
+user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
+user32.GetAsyncKeyState.restype = ctypes.c_short
 
 gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 gdi32.CreateCompatibleDC.restype = wintypes.HDC
@@ -141,6 +152,7 @@ gdiplus.GdipDisposeImage.restype = ctypes.c_uint32
 
 VK_CONTROL = 0x11
 VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
 VK_S = ord('S')
 VK_W = ord('W')
 KEYEVENTF_KEYUP = 0x0002
@@ -185,13 +197,21 @@ def get_window_title(hwnd):
     return buf.value
 
 
+def get_window_class(hwnd):
+    buf = ctypes.create_unicode_buffer(256)
+    user32.GetClassNameW(hwnd, buf, 256)
+    return buf.value
+
+
 def find_image_windows():
-    """Return list of (hwnd, title) for visible windows whose title matches
-    the Brave image-viewer dimension pattern."""
+    """Return list of (hwnd, title) for visible Chromium-browser windows
+    whose title matches the Brave image-viewer dimension pattern."""
     results = []
 
     def callback(hwnd, _):
         if not user32.IsWindowVisible(hwnd):
+            return True
+        if get_window_class(hwnd) != BRAVE_WINDOW_CLASS:
             return True
         title = get_window_title(hwnd)
         if title and IMAGE_TAB_TITLE_RE.search(title):
@@ -207,8 +227,15 @@ def activate_window(hwnd):
         user32.ShowWindow(hwnd, SW_RESTORE)
     if not user32.SetForegroundWindow(hwnd):
         err = ctypes.get_last_error()
-        raise OSError(f"SetForegroundWindow failed (error {err})")
+        if err:
+            raise OSError(f"SetForegroundWindow failed (error {err})")
+        raise OSError("SetForegroundWindow refused (Windows blocked focus change)")
     time.sleep(ACTIVATE_DELAY)
+
+
+def abort_requested():
+    """True if Esc was pressed since the last call (or is currently held)."""
+    return bool(user32.GetAsyncKeyState(VK_ESCAPE) & 0x8000)
 
 
 def press_key(vk):
@@ -275,7 +302,8 @@ def capture_screen(x=None, y=None, w=None, h=None):
         if not gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY):
             raise OSError(f"BitBlt failed (error {ctypes.get_last_error()})")
 
-        # BITMAPINFOHEADER + blank color table. Negative height = top-down.
+        # BITMAPINFOHEADER. 24bpp has no color table, so 40 bytes is enough.
+        # Negative biHeight = top-down rows.
         header = struct.pack(
             '<IiiHHIIiiII',
             40,      # biSize
@@ -286,7 +314,7 @@ def capture_screen(x=None, y=None, w=None, h=None):
             0, 0,    # biXPelsPerMeter, biYPelsPerMeter
             0, 0,    # biClrUsed, biClrImportant
         )
-        bmi = ctypes.create_string_buffer(header, 40 + 4 * 3)
+        bmi = ctypes.create_string_buffer(header, 40)
 
         stride_padded = ((w * 3 + 3) // 4) * 4
         buf = (ctypes.c_ubyte * (stride_padded * h))()
@@ -370,7 +398,12 @@ def load_image_via_gdiplus(path):
 
 def load_image_24bit(path):
     """Load any supported image format as packed 24-bit BGR, top-down.
+    Relative paths are resolved against the script directory, so the
+    script works regardless of the caller's CWD.
     BMPs go through the stdlib loader; PNG/JPG/GIF/TIFF go through GDI+."""
+    path = str(path)
+    if not os.path.isabs(path):
+        path = os.path.join(SCRIPT_DIR, path)
     if path.lower().endswith('.bmp'):
         return load_bmp_24bit(path)
     return load_image_via_gdiplus(path)
@@ -491,7 +524,11 @@ def main():
     n = args.n
 
     print("=== Brave Image Saver (zero-dep) ===\n")
-    print(f"Max images to save: {n}\n")
+    print(f"Max images to save: {n}")
+    print("Hold Esc to abort between images.\n")
+
+    # Clear any lingering Esc state from before startup.
+    abort_requested()
 
     total_start = time.time()
     processed = 0
@@ -501,6 +538,10 @@ def main():
     # after each Ctrl+W. Snapshotting up front would cap the run at the
     # number of separate Brave *windows*, not tabs.
     for i in range(1, n + 1):
+        if abort_requested():
+            print(" Esc pressed — aborting.")
+            break
+
         windows = find_image_windows()
         if not windows:
             print(" No image tab currently active in any Brave window — stopping.")
