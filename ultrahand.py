@@ -507,3 +507,119 @@ def click_template(template_path, region=None, button='left', duration=0):
         return False
     move_and_click(pos[0], pos[1], button, duration=duration)
     return True
+
+
+# ====================== FUZZY IMAGE SEARCH ======================
+# Normalized cross-correlation via numpy FFT. Handles sub-pixel AA, mild
+# DPI mismatch, and color-profile differences that break the exact-match
+# path. Requires pillow and numpy — lazy-imported so the exact path stays
+# dep-free.
+
+def _load_template_luma(path):
+    """Load `path` via Pillow, return (H, W) float64 grayscale numpy array."""
+    import numpy as np
+    from PIL import Image
+    img = Image.open(str(path)).convert('L')  # BT.601 luma
+    return np.asarray(img, dtype=np.float64)
+
+
+def _haystack_luma(pixels, hw, hh):
+    """Convert capture_screen's packed BGR bytes to a float64 grayscale array."""
+    import numpy as np
+    bgr = np.frombuffer(pixels, dtype=np.uint8).reshape(hh, hw, 3)
+    # BT.601 luma: Y = 0.299 R + 0.587 G + 0.114 B
+    return (0.114 * bgr[:, :, 0] + 0.587 * bgr[:, :, 1] + 0.299 * bgr[:, :, 2])
+
+
+def _ncc_map(haystack, template):
+    """Valid-area normalized cross-correlation map.
+    Both inputs are float64 2-D arrays. Returns an array of shape
+    (hh-th+1, hw-tw+1) with NCC values in [-1, 1]."""
+    import numpy as np
+
+    hh, hw = haystack.shape
+    th, tw = template.shape
+    n = th * tw
+
+    # Integral images give us local window sum and sum-of-squares for every
+    # valid position in one vectorized slice. Pad only top/left with a zero
+    # row/column so the integral image has shape (hh+1, hw+1).
+    pad_sum = np.pad(haystack, ((1, 0), (1, 0)), mode='constant').cumsum(0).cumsum(1)
+    pad_sq = np.pad(haystack * haystack, ((1, 0), (1, 0)), mode='constant').cumsum(0).cumsum(1)
+    win_sum = (pad_sum[th:, tw:] - pad_sum[:-th, tw:]
+               - pad_sum[th:, :-tw] + pad_sum[:-th, :-tw])
+    win_sq = (pad_sq[th:, tw:] - pad_sq[:-th, tw:]
+              - pad_sq[th:, :-tw] + pad_sq[:-th, :-tw])
+
+    win_mean = win_sum / n
+    win_var = np.maximum(win_sq / n - win_mean * win_mean, 0.0)
+
+    t_mean = template.mean()
+    t_zm = template - t_mean
+    t_sumsq = (t_zm * t_zm).sum()
+    if t_sumsq == 0:
+        return np.zeros((hh - th + 1, hw - tw + 1))
+
+    # Cross-correlation via FFT-based linear convolution with flipped template.
+    fft_h = 1 << int(np.ceil(np.log2(hh + th - 1)))
+    fft_w = 1 << int(np.ceil(np.log2(hw + tw - 1)))
+    h_fft = np.fft.rfft2(haystack, s=(fft_h, fft_w))
+    t_flip = template[::-1, ::-1]
+    t_fft = np.fft.rfft2(t_flip, s=(fft_h, fft_w))
+    xcorr_full = np.fft.irfft2(h_fft * t_fft, s=(fft_h, fft_w))
+    xcorr = xcorr_full[th - 1:hh, tw - 1:hw]  # shape (hh-th+1, hw-tw+1)
+
+    # Standard NCC derivation. See e.g. scikit-image.feature.match_template.
+    numerator = xcorr - win_mean * (t_mean * n)
+    denom = np.sqrt(win_var * n * t_sumsq)
+    ncc = np.zeros_like(numerator)
+    nonzero = denom > 0
+    ncc[nonzero] = numerator[nonzero] / denom[nonzero]
+    return ncc
+
+
+def find_template_fuzzy(template_path, threshold=0.9, region=None):
+    """Fuzzy screen search via normalized cross-correlation.
+    Returns (center_x, center_y, score) in screen coordinates, or None if
+    the best match is below `threshold`. Requires pillow + numpy.
+
+    `threshold` is in [-1, 1]; typical useful range is 0.8–0.99.
+    Grayscale comparison — templates with only color-channel differences
+    from the screen content will score identically to the grayscale match."""
+    import numpy as np
+
+    template = _load_template_luma(template_path)
+    th, tw = template.shape
+
+    if region is None:
+        off_x, off_y, _, _ = virtual_screen_bounds()
+        pixels, hw, hh = capture_screen()
+    else:
+        off_x, off_y, rw, rh = region
+        pixels, hw, hh = capture_screen(off_x, off_y, rw, rh)
+
+    if th > hh or tw > hw:
+        return None
+
+    haystack = _haystack_luma(pixels, hw, hh)
+    ncc = _ncc_map(haystack, template)
+
+    max_idx = np.unravel_index(int(np.argmax(ncc)), ncc.shape)
+    max_score = float(ncc[max_idx])
+    if max_score < threshold:
+        return None
+
+    y, x = max_idx
+    return off_x + int(x) + tw // 2, off_y + int(y) + th // 2, max_score
+
+
+def click_template_fuzzy(template_path, threshold=0.9, region=None,
+                         button='left', duration=0):
+    """Fuzzy find-and-click. Returns True on hit (with score) or False.
+    See find_template_fuzzy for matching semantics."""
+    hit = find_template_fuzzy(template_path, threshold=threshold, region=region)
+    if hit is None:
+        return False
+    x, y, _ = hit
+    move_and_click(x, y, button, duration=duration)
+    return True
