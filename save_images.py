@@ -1,118 +1,130 @@
-import pyautogui
+"""Brave Image Saver — zero-dependency Windows version.
+
+Finds Brave windows whose title contains a "(WIDTH×HEIGHT)" dimension marker
+(Brave's image-viewer tabs) and, for each, sends Ctrl+S → Enter → Ctrl+W to
+save the image at its default name and close the tab.
+
+Uses only the Python standard library plus user32.dll (ships with Windows).
+"""
+
+import ctypes
+from ctypes import wintypes
 import time
 import re
-import os
 import sys
 import argparse
 
 # ====================== CONFIGURATION ======================
-CENTER_OFFSET_Y = 0  # Adjust if right-click misses the image (e.g. -100)
-SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-SAVE_AS_MENU_IMG = os.path.join(SCRIPT_DIR, 'save_image_as.png')
-SAVE_BUTTON_IMG = os.path.join(SCRIPT_DIR, 'save_button.png')
-
-# Brave image-viewer tab titles contain the dimensions as "WIDTH×HEIGHT"
+# Brave image-viewer tab titles contain dimensions as "WIDTH×HEIGHT"
 # using U+00D7 (×), not ASCII 'x'. Don't "fix" this to 'x'.
 IMAGE_TAB_TITLE_RE = re.compile(r'\(\d+×\d+\)')
 
-# Number of Down-arrow presses to reach "Save image as…" if template match fails.
-# Tied to Brave's current context-menu order; adjust if menu changes.
-SAVE_AS_MENU_DOWN_PRESSES = 6
-
-# Template-match tolerance. Requires opencv-python; falls back to exact match.
-MATCH_CONFIDENCE = 0.9
-
-# Performance settings
-RIGHT_CLICK_DELAY = 0.3
-MENU_DELAY = 0.3
-SAVE_DELAY = 0.3
-TAB_CLOSE_DELAY = 0.3
 ACTIVATE_DELAY = 0.3
-MOVE_DURATION = 0.1
+SAVE_DIALOG_DELAY = 0.6   # Time for Save As dialog to appear after Ctrl+S
+SAVE_COMPLETE_DELAY = 0.6  # Time for file to write after Enter
+TAB_CLOSE_DELAY = 0.3
+
+# ====================== WIN32 BINDINGS ======================
+user32 = ctypes.WinDLL('user32', use_last_error=True)
+
+EnumWindowsProc = ctypes.WINFUNCTYPE(
+    wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
+)
+
+user32.EnumWindows.argtypes = [EnumWindowsProc, wintypes.LPARAM]
+user32.EnumWindows.restype = wintypes.BOOL
+user32.GetWindowTextLengthW.argtypes = [wintypes.HWND]
+user32.GetWindowTextLengthW.restype = ctypes.c_int
+user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+user32.GetWindowTextW.restype = ctypes.c_int
+user32.IsWindowVisible.argtypes = [wintypes.HWND]
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = [wintypes.HWND]
+user32.IsIconic.restype = wintypes.BOOL
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+user32.ShowWindow.restype = wintypes.BOOL
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.keybd_event.argtypes = [
+    wintypes.BYTE, wintypes.BYTE, wintypes.DWORD, ctypes.c_void_p
+]
+user32.keybd_event.restype = None
+
+VK_CONTROL = 0x11
+VK_RETURN = 0x0D
+VK_S = ord('S')
+VK_W = ord('W')
+KEYEVENTF_KEYUP = 0x0002
+SW_RESTORE = 9
+
 
 class NoBraveImageWindow(Exception):
     pass
 
-def check_templates_exist():
-    for img in [SAVE_AS_MENU_IMG, SAVE_BUTTON_IMG]:
-        if not os.path.exists(img):
-            print(f"ERROR: '{img}' not found!")
-            print("Please make sure both PNG files are present next to the script.")
-            sys.exit(1)
 
-def activate_brave_window():
-    all_windows = pyautogui.getAllWindows()
-    for win in all_windows:
-        if win.title and IMAGE_TAB_TITLE_RE.search(win.title):
-            win.activate()
-            time.sleep(ACTIVATE_DELAY)
-            print(f" Activated window: {win.title}")
+def get_window_title(hwnd):
+    length = user32.GetWindowTextLengthW(hwnd)
+    if length == 0:
+        return ''
+    buf = ctypes.create_unicode_buffer(length + 1)
+    user32.GetWindowTextW(hwnd, buf, length + 1)
+    return buf.value
+
+
+def find_image_windows():
+    """Return list of (hwnd, title) for visible windows whose title matches
+    the Brave image-viewer dimension pattern."""
+    results = []
+
+    def callback(hwnd, _):
+        if not user32.IsWindowVisible(hwnd):
             return True
-    raise NoBraveImageWindow(
-        "No Brave window with (width×height) title found — "
-        "all image tabs may already be closed."
-    )
+        title = get_window_title(hwnd)
+        if title and IMAGE_TAB_TITLE_RE.search(title):
+            results.append((hwnd, title))
+        return True
 
-def locate_center(image_path):
-    """Return center coords of `image_path` on screen, or None if not found.
-    Uses opencv confidence matching when available; falls back to exact match."""
-    try:
-        return pyautogui.locateCenterOnScreen(image_path, confidence=MATCH_CONFIDENCE)
-    except NotImplementedError:
-        # opencv-python not installed — fall back to exact match
-        try:
-            return pyautogui.locateCenterOnScreen(image_path)
-        except pyautogui.ImageNotFoundException:
-            return None
-    except pyautogui.ImageNotFoundException:
-        return None
+    user32.EnumWindows(EnumWindowsProc(callback), 0)
+    return results
 
-def right_click_center():
-    win = pyautogui.getActiveWindow()
-    if win:
-        x = win.left + (win.width // 2)
-        y = win.top + (win.height // 2) + CENTER_OFFSET_Y
-        pyautogui.moveTo(x, y, duration=MOVE_DURATION)
-        pyautogui.rightClick()
-        print(f" Right-clicked at center ({x}, {y})")
-    else:
-        w, h = pyautogui.size()
-        pyautogui.moveTo(w // 2, h // 2, duration=MOVE_DURATION)
-        pyautogui.rightClick()
-        print(" Right-clicked at screen center (fallback)")
 
-def save_image():
-    right_click_center()
-    time.sleep(RIGHT_CLICK_DELAY)
+def activate_window(hwnd):
+    if user32.IsIconic(hwnd):
+        user32.ShowWindow(hwnd, SW_RESTORE)
+    if not user32.SetForegroundWindow(hwnd):
+        err = ctypes.get_last_error()
+        raise OSError(f"SetForegroundWindow failed (error {err})")
+    time.sleep(ACTIVATE_DELAY)
 
-    print(" Looking for 'Save image as...'")
-    pos = locate_center(SAVE_AS_MENU_IMG)
-    if pos:
-        pyautogui.moveTo(pos, duration=MOVE_DURATION)
-        pyautogui.click()
-        print(" Clicked 'Save image as...'")
-    else:
-        print(f" Template miss — falling back to {SAVE_AS_MENU_DOWN_PRESSES}× Down + Enter")
-        pyautogui.press('down', presses=SAVE_AS_MENU_DOWN_PRESSES)
-        pyautogui.press('enter')
-    time.sleep(MENU_DELAY)
 
-    print(" Looking for Save button...")
-    pos = locate_center(SAVE_BUTTON_IMG)
-    if pos:
-        pyautogui.moveTo(pos, duration=MOVE_DURATION)
-        pyautogui.click()
-        print(" Clicked Save button")
-    else:
-        print(" Template miss — falling back to Enter")
-        pyautogui.press('enter')
-    time.sleep(SAVE_DELAY)
-    print(" Image saved.")
+def press_key(vk):
+    user32.keybd_event(vk, 0, 0, None)
+    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, None)
 
-def close_current_tab():
-    print(" Closing current tab (Ctrl + W)...")
-    pyautogui.hotkey('ctrl', 'w')
+
+def press_combo(modifier_vk, key_vk):
+    user32.keybd_event(modifier_vk, 0, 0, None)
+    user32.keybd_event(key_vk, 0, 0, None)
+    user32.keybd_event(key_vk, 0, KEYEVENTF_KEYUP, None)
+    user32.keybd_event(modifier_vk, 0, KEYEVENTF_KEYUP, None)
+
+
+def save_one(hwnd, title):
+    print(f" Activating: {title}")
+    activate_window(hwnd)
+
+    print(" Ctrl+S (Save As)")
+    press_combo(VK_CONTROL, VK_S)
+    time.sleep(SAVE_DIALOG_DELAY)
+
+    print(" Enter (accept default filename)")
+    press_key(VK_RETURN)
+    time.sleep(SAVE_COMPLETE_DELAY)
+
+    print(" Ctrl+W (close tab)")
+    press_combo(VK_CONTROL, VK_W)
     time.sleep(TAB_CLOSE_DELAY)
+
 
 def positive_int(value):
     ivalue = int(value)
@@ -120,55 +132,51 @@ def positive_int(value):
         raise argparse.ArgumentTypeError(f"{value} is not a positive integer")
     return ivalue
 
+
 def main():
-    parser = argparse.ArgumentParser(description="Brave Image Saver with Timers")
+    parser = argparse.ArgumentParser(description="Brave Image Saver (zero-dep)")
     parser.add_argument('n', nargs='?', type=positive_int, default=1,
-                        help="Number of images to save (default: 1)")
+                        help="Max number of images to save (default: 1)")
     args = parser.parse_args()
     n = args.n
 
-    print("=== Brave Image Saver (with Cumulative Timer) ===\n")
-    print(f"Number of images to save: {n}")
-    print("Abort at any time by slamming the mouse into a screen corner "
-          "(pyautogui FAILSAFE).\n")
+    print("=== Brave Image Saver (zero-dep) ===\n")
+    print(f"Max images to save: {n}\n")
 
-    check_templates_exist()
-
-    total_start_time = time.time()
+    total_start = time.time()
     processed = 0
 
-    for i in range(n):
-        print(f"\n[{i+1}/{n}] Processing image...")
-        photo_start_time = time.time()
+    # Snapshot the target windows up front so closing tabs can't reshuffle
+    # the iteration order mid-run.
+    windows = find_image_windows()
+    if not windows:
+        print("No Brave windows with (width×height) titles found.", file=sys.stderr)
+        sys.exit(1)
 
+    targets = windows[:n]
+    print(f"Found {len(windows)} image window(s); processing {len(targets)}.\n")
+
+    for i, (hwnd, title) in enumerate(targets, start=1):
+        print(f"[{i}/{len(targets)}] {title}")
+        photo_start = time.time()
         try:
-            activate_brave_window()
-        except NoBraveImageWindow as e:
-            print(f" {e}")
-            print(" Stopping early — no more image tabs to process.")
-            break
-
-        save_image()
-        close_current_tab()
-
-        photo_end_time = time.time()
-        photo_duration = photo_end_time - photo_start_time
-        cumulative_time = photo_end_time - total_start_time
+            save_one(hwnd, title)
+        except OSError as e:
+            print(f" Skipping — {e}", file=sys.stderr)
+            continue
+        elapsed = time.time() - photo_start
         processed += 1
+        print(f" ✓ done in {elapsed:.2f}s  (cumulative {time.time() - total_start:.2f}s)\n")
 
-        print(f"✓ Image {i+1} completed in {photo_duration:.2f} seconds")
-        print(f"   Cumulative time: {cumulative_time:.2f} seconds")
-
-    total_duration = time.time() - total_start_time
-
-    print("\n" + "=" * 55)
-    print("SCRIPT FINISHED")
-    print(f"Total images processed : {processed}")
-    print(f"Total time taken       : {total_duration:.2f} seconds")
+    total = time.time() - total_start
+    print("=" * 55)
+    print(f"Processed : {processed}/{len(targets)}")
+    print(f"Total time: {total:.2f}s")
     if processed:
-        print(f"Average time per image : {total_duration / processed:.2f} seconds")
+        print(f"Average   : {total / processed:.2f}s per image")
     print("=" * 55)
     print("Check your Downloads folder.")
+
 
 if __name__ == "__main__":
     main()
