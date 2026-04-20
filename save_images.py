@@ -10,7 +10,7 @@ import re
 import sys
 import time
 
-import ultrahand as uh
+import ultrahouse as uh
 
 
 # Brave image-viewer tab titles contain dimensions as "WIDTH×HEIGHT"

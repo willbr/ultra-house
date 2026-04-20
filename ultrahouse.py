@@ -1,4 +1,4 @@
-"""ultrahand — zero-dependency Windows GUI automation primitives.
+"""ultrahouse — zero-dependency Windows GUI automation primitives.
 
 Windows, keyboard, mouse, screen capture, and image template matching
 built directly on user32 / gdi32 / gdiplus via ctypes. No pip deps.
