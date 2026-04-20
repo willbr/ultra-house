@@ -66,6 +66,14 @@ user32.mouse_event.argtypes = [
 user32.mouse_event.restype = None
 user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 user32.SetCursorPos.restype = wintypes.BOOL
+
+
+class POINT(ctypes.Structure):
+    _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+
+
+user32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
+user32.GetCursorPos.restype = wintypes.BOOL
 user32.GetDC.argtypes = [wintypes.HWND]
 user32.GetDC.restype = wintypes.HDC
 user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
@@ -251,8 +259,34 @@ def press_combo(modifier_vk, key_vk):
 
 
 # ====================== MOUSE ======================
-def move_mouse(x, y):
-    user32.SetCursorPos(int(x), int(y))
+MOVE_STEP_INTERVAL = 0.01  # Target ~100 steps/sec when lerping
+
+
+def get_cursor_pos():
+    p = POINT()
+    user32.GetCursorPos(ctypes.byref(p))
+    return p.x, p.y
+
+
+def move_mouse(x, y, duration=0):
+    """Move cursor to (x, y). `duration` in seconds animates the move as a
+    linear interpolation from the current position; 0 (the default)
+    teleports immediately."""
+    x, y = int(x), int(y)
+    if duration <= 0:
+        user32.SetCursorPos(x, y)
+        return
+
+    sx, sy = get_cursor_pos()
+    if (sx, sy) == (x, y):
+        return
+
+    steps = max(1, int(round(duration / MOVE_STEP_INTERVAL)))
+    for i in range(1, steps + 1):
+        t = i / steps
+        user32.SetCursorPos(int(sx + (x - sx) * t), int(sy + (y - sy) * t))
+        if i < steps:
+            time.sleep(MOVE_STEP_INTERVAL)
 
 
 def click_mouse(button='left'):
@@ -266,8 +300,8 @@ def click_mouse(button='left'):
     user32.mouse_event(up, 0, 0, 0, None)
 
 
-def move_and_click(x, y, button='left'):
-    move_mouse(x, y)
+def move_and_click(x, y, button='left', duration=0):
+    move_mouse(x, y, duration=duration)
     time.sleep(0.05)  # Let cursor settle before the click registers
     click_mouse(button)
 
@@ -483,12 +517,13 @@ def find_template(template_path, region=None):
     return None
 
 
-def click_template(template_path, region=None, button='left'):
-    """Find a template on screen and click its center. Returns True on hit."""
+def click_template(template_path, region=None, button='left', duration=0):
+    """Find a template on screen and click its center. Returns True on hit.
+    `duration` animates the mouse move as a lerp (see move_mouse)."""
     pos = find_template(template_path, region)
     if pos is None:
         return False
-    move_and_click(pos[0], pos[1], button)
+    move_and_click(pos[0], pos[1], button, duration=duration)
     return True
 
 
