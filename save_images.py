@@ -28,6 +28,7 @@ TAB_CLOSE_DELAY = 0.3
 # ====================== WIN32 BINDINGS ======================
 user32 = ctypes.WinDLL('user32', use_last_error=True)
 gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
+gdiplus = ctypes.WinDLL('gdiplus', use_last_error=True)
 
 EnumWindowsProc = ctypes.WINFUNCTYPE(
     wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
@@ -86,6 +87,58 @@ gdi32.DeleteObject.restype = wintypes.BOOL
 gdi32.DeleteDC.argtypes = [wintypes.HDC]
 gdi32.DeleteDC.restype = wintypes.BOOL
 
+
+class GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [
+        ('GdiplusVersion', ctypes.c_uint32),
+        ('DebugEventCallback', ctypes.c_void_p),
+        ('SuppressBackgroundThread', wintypes.BOOL),
+        ('SuppressExternalCodecs', wintypes.BOOL),
+    ]
+
+
+class GpRect(ctypes.Structure):
+    _fields_ = [
+        ('X', ctypes.c_int), ('Y', ctypes.c_int),
+        ('Width', ctypes.c_int), ('Height', ctypes.c_int),
+    ]
+
+
+class BitmapData(ctypes.Structure):
+    _fields_ = [
+        ('Width', ctypes.c_uint),
+        ('Height', ctypes.c_uint),
+        ('Stride', ctypes.c_int),
+        ('PixelFormat', ctypes.c_int),
+        ('Scan0', ctypes.c_void_p),
+        ('Reserved', ctypes.c_size_t),
+    ]
+
+
+gdiplus.GdiplusStartup.argtypes = [
+    ctypes.POINTER(ctypes.c_ulonglong),
+    ctypes.POINTER(GdiplusStartupInput),
+    ctypes.c_void_p,
+]
+gdiplus.GdiplusStartup.restype = ctypes.c_uint32
+gdiplus.GdipCreateBitmapFromFile.argtypes = [
+    wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p),
+]
+gdiplus.GdipCreateBitmapFromFile.restype = ctypes.c_uint32
+gdiplus.GdipGetImageWidth.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+gdiplus.GdipGetImageWidth.restype = ctypes.c_uint32
+gdiplus.GdipGetImageHeight.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
+gdiplus.GdipGetImageHeight.restype = ctypes.c_uint32
+gdiplus.GdipBitmapLockBits.argtypes = [
+    ctypes.c_void_p, ctypes.POINTER(GpRect), ctypes.c_uint, ctypes.c_int,
+    ctypes.POINTER(BitmapData),
+]
+gdiplus.GdipBitmapLockBits.restype = ctypes.c_uint32
+gdiplus.GdipBitmapUnlockBits.argtypes = [ctypes.c_void_p, ctypes.POINTER(BitmapData)]
+gdiplus.GdipBitmapUnlockBits.restype = ctypes.c_uint32
+gdiplus.GdipDisposeImage.argtypes = [ctypes.c_void_p]
+gdiplus.GdipDisposeImage.restype = ctypes.c_uint32
+
 VK_CONTROL = 0x11
 VK_RETURN = 0x0D
 VK_S = ord('S')
@@ -104,9 +157,8 @@ DIB_RGB_COLORS = 0
 SM_CXSCREEN = 0
 SM_CYSCREEN = 1
 
-
-class NoBraveImageWindow(Exception):
-    pass
+PixelFormat24bppRGB = 0x00021808
+ImageLockModeRead = 1
 
 
 def get_window_title(hwnd):
@@ -240,6 +292,72 @@ def capture_screen(x=0, y=0, w=None, h=None):
         user32.ReleaseDC(None, hdc_screen)
 
 
+_gdiplus_token = None
+
+def _ensure_gdiplus():
+    global _gdiplus_token
+    if _gdiplus_token is not None:
+        return
+    inp = GdiplusStartupInput(1, None, False, False)
+    token = ctypes.c_ulonglong()
+    status = gdiplus.GdiplusStartup(ctypes.byref(token), ctypes.byref(inp), None)
+    if status != 0:
+        raise OSError(f"GdiplusStartup failed (status {status})")
+    _gdiplus_token = token
+
+
+def load_image_via_gdiplus(path):
+    """Load any GDI+-supported image (PNG, JPG, BMP, GIF, TIFF) as packed
+    24-bit BGR bytes, top-down. Returns (pixels, width, height)."""
+    _ensure_gdiplus()
+
+    bitmap = ctypes.c_void_p()
+    status = gdiplus.GdipCreateBitmapFromFile(path, ctypes.byref(bitmap))
+    if status != 0:
+        raise OSError(f"GdipCreateBitmapFromFile({path!r}) failed (status {status})")
+
+    try:
+        w = ctypes.c_uint()
+        h = ctypes.c_uint()
+        gdiplus.GdipGetImageWidth(bitmap, ctypes.byref(w))
+        gdiplus.GdipGetImageHeight(bitmap, ctypes.byref(h))
+        W, H = w.value, h.value
+
+        rect = GpRect(0, 0, W, H)
+        bmd = BitmapData()
+        status = gdiplus.GdipBitmapLockBits(
+            bitmap, ctypes.byref(rect), ImageLockModeRead,
+            PixelFormat24bppRGB, ctypes.byref(bmd),
+        )
+        if status != 0:
+            raise OSError(f"GdipBitmapLockBits failed (status {status})")
+
+        try:
+            stride = bmd.Stride
+            if stride <= 0:
+                raise OSError(f"Unexpected negative/zero stride: {stride}")
+            raw = ctypes.string_at(bmd.Scan0, stride * H)
+            if stride == W * 3:
+                pixels = raw
+            else:
+                pixels = b''.join(
+                    raw[r * stride : r * stride + W * 3] for r in range(H)
+                )
+            return pixels, W, H
+        finally:
+            gdiplus.GdipBitmapUnlockBits(bitmap, ctypes.byref(bmd))
+    finally:
+        gdiplus.GdipDisposeImage(bitmap)
+
+
+def load_image_24bit(path):
+    """Load any supported image format as packed 24-bit BGR, top-down.
+    BMPs go through the stdlib loader; PNG/JPG/GIF/TIFF go through GDI+."""
+    if path.lower().endswith('.bmp'):
+        return load_bmp_24bit(path)
+    return load_image_via_gdiplus(path)
+
+
 def load_bmp_24bit(path):
     """Load a 24-bit uncompressed BMP as packed top-down BGR.
     Returns (pixels, width, height). Raises ValueError for unsupported formats."""
@@ -272,8 +390,9 @@ def load_bmp_24bit(path):
 
 def find_template(template_path, region=None):
     """Search the screen (or `region` = (x, y, w, h)) for an exact pixel
-    match of `template_path` (24-bit BMP). Returns center (x, y) or None."""
-    needle, nw, nh = load_bmp_24bit(template_path)
+    match of `template_path`. PNG/JPG/BMP are accepted (via GDI+).
+    Returns center (x, y) or None."""
+    needle, nw, nh = load_image_24bit(template_path)
     if region is None:
         haystack, hw, hh = capture_screen()
         off_x, off_y = 0, 0
