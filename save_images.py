@@ -10,7 +10,7 @@ import re
 import sys
 import time
 
-import winauto as wa
+import ultrahand as uh
 
 
 # Brave image-viewer tab titles contain dimensions as "WIDTH×HEIGHT"
@@ -31,26 +31,26 @@ def find_image_windows():
     """Return [(hwnd, title)] for Chromium windows with image-viewer titles."""
     return [
         (hwnd, title)
-        for hwnd, title, cls in wa.enumerate_windows()
+        for hwnd, title, cls in uh.enumerate_windows()
         if cls == BRAVE_WINDOW_CLASS and title and IMAGE_TAB_TITLE_RE.search(title)
     ]
 
 
 def save_one(hwnd, title):
     print(f" Activating: {title}")
-    wa.activate_window(hwnd)
+    uh.activate_window(hwnd)
     time.sleep(ACTIVATE_DELAY)
 
     print(" Ctrl+S (Save As)")
-    wa.press_combo(wa.VK_CONTROL, wa.VK_S)
+    uh.press_combo(uh.VK_CONTROL, uh.VK_S)
     time.sleep(SAVE_DIALOG_DELAY)
 
     print(" Enter (accept default filename)")
-    wa.press_key(wa.VK_RETURN)
+    uh.press_key(uh.VK_RETURN)
     time.sleep(SAVE_COMPLETE_DELAY)
 
     print(" Ctrl+W (close tab)")
-    wa.press_combo(wa.VK_CONTROL, wa.VK_W)
+    uh.press_combo(uh.VK_CONTROL, uh.VK_W)
     time.sleep(TAB_CLOSE_DELAY)
 
 
@@ -73,7 +73,7 @@ def main():
     print("Hold Esc to abort between images.\n")
 
     # Clear any latched Esc state from before startup.
-    wa.abort_requested()
+    uh.abort_requested()
 
     total_start = time.time()
     processed = 0
@@ -83,7 +83,7 @@ def main():
     # after each Ctrl+W. Snapshotting up front would cap the run at the
     # number of separate Brave *windows*, not tabs.
     for i in range(1, n + 1):
-        if wa.abort_requested():
+        if uh.abort_requested():
             print(" Esc pressed — aborting.")
             break
 
