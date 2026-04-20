@@ -154,8 +154,23 @@ MOUSEEVENTF_RIGHTUP = 0x0010
 SRCCOPY = 0x00CC0020
 BI_RGB = 0
 DIB_RGB_COLORS = 0
-SM_CXSCREEN = 0
-SM_CYSCREEN = 1
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+
+# Make the process DPI-aware BEFORE any HDC/HWND work, so BitBlt returns
+# physical pixels and coordinates match what SetCursorPos expects across
+# monitors with different DPI scaling. DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4.
+try:
+    user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+    user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
+    user32.SetProcessDpiAwarenessContext(-4)
+except (AttributeError, OSError):
+    try:
+        user32.SetProcessDPIAware()  # Vista+ fallback (system-wide DPI only)
+    except Exception:
+        pass
 
 PixelFormat24bppRGB = 0x00021808
 ImageLockModeRead = 1
@@ -234,20 +249,23 @@ def move_and_click(x, y, button='left'):
 # Pixel buffers are packed 24-bit BGR, top-down. "Stride" is bytes per row
 # (which for packed data is just width * 3).
 
-def screen_size():
-    return (user32.GetSystemMetrics(SM_CXSCREEN),
-            user32.GetSystemMetrics(SM_CYSCREEN))
+def virtual_screen_bounds():
+    """Return (x, y, w, h) covering all monitors. x or y may be negative if
+    a monitor sits to the left of or above the primary."""
+    return (user32.GetSystemMetrics(SM_XVIRTUALSCREEN),
+            user32.GetSystemMetrics(SM_YVIRTUALSCREEN),
+            user32.GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            user32.GetSystemMetrics(SM_CYVIRTUALSCREEN))
 
 
-def capture_screen(x=0, y=0, w=None, h=None):
+def capture_screen(x=None, y=None, w=None, h=None):
     """Capture a screen region as packed 24-bit BGR bytes, top-down.
+    With no args, captures the full virtual screen (all monitors).
     Returns (pixels, width, height)."""
-    if w is None or h is None:
-        sw, sh = screen_size()
-        if w is None:
-            w = sw - x
-        if h is None:
-            h = sh - y
+    if x is None and y is None and w is None and h is None:
+        x, y, w, h = virtual_screen_bounds()
+    elif x is None or y is None or w is None or h is None:
+        raise TypeError("capture_screen: pass all of x/y/w/h or none")
 
     hdc_screen = user32.GetDC(None)
     hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
@@ -394,8 +412,8 @@ def find_template(template_path, region=None):
     Returns center (x, y) or None."""
     needle, nw, nh = load_image_24bit(template_path)
     if region is None:
+        off_x, off_y, _, _ = virtual_screen_bounds()
         haystack, hw, hh = capture_screen()
-        off_x, off_y = 0, 0
     else:
         off_x, off_y, rw, rh = region
         haystack, hw, hh = capture_screen(off_x, off_y, rw, rh)
