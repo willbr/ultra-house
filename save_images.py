@@ -478,18 +478,18 @@ def main():
     total_start = time.time()
     processed = 0
 
-    # Snapshot the target windows up front so closing tabs can't reshuffle
-    # the iteration order mid-run.
-    windows = find_image_windows()
-    if not windows:
-        print("No Brave windows with (width×height) titles found.", file=sys.stderr)
-        sys.exit(1)
+    # Re-find the image window each iteration: tabs inside one Brave window
+    # share a single HWND, and its title updates to the active tab's title
+    # after each Ctrl+W. Snapshotting up front would cap the run at the
+    # number of separate Brave *windows*, not tabs.
+    for i in range(1, n + 1):
+        windows = find_image_windows()
+        if not windows:
+            print(" No image tab currently active in any Brave window — stopping.")
+            break
 
-    targets = windows[:n]
-    print(f"Found {len(windows)} image window(s); processing {len(targets)}.\n")
-
-    for i, (hwnd, title) in enumerate(targets, start=1):
-        print(f"[{i}/{len(targets)}] {title}")
+        hwnd, title = windows[0]
+        print(f"[{i}/{n}] {title}")
         photo_start = time.time()
         try:
             save_one(hwnd, title)
@@ -500,9 +500,13 @@ def main():
         processed += 1
         print(f" ✓ done in {elapsed:.2f}s  (cumulative {time.time() - total_start:.2f}s)\n")
 
+    if processed == 0:
+        print("No Brave windows with (width×height) titles found.", file=sys.stderr)
+        sys.exit(1)
+
     total = time.time() - total_start
     print("=" * 55)
-    print(f"Processed : {processed}/{len(targets)}")
+    print(f"Processed : {processed}/{n}")
     print(f"Total time: {total:.2f}s")
     if processed:
         print(f"Average   : {total / processed:.2f}s per image")
